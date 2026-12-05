@@ -1,0 +1,8 @@
+flowchart TD
+    A[Cancel pressed] --> B{Source}
+    B -->|Tender popup / pinpad payment| C[Cancel tender + pinpad payment]
+    C --> D[Keep loyalty if PENDING or LOCKED]
+    B -->|Pinpad loyalty prompt| E[Customer withdrew: clear loyalty only]
+    B -->|Full void key| F{Authorized?}
+    F -->|yes| G[Void basket, expire loyalty with reason]
+    F -->|no| H[Reject]
