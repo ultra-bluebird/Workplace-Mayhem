@@ -3,13 +3,20 @@
 //! A task reaches normal allocation only as an `AllocatableTask`, which can be
 //! built only by `gate()`. Prohibited, unrecognized, hazard-blocked and
 //! review-required tasks return `blocked_pending_review` with deferral
-//! "not_applicable" and never enter capacity allocation. This module models
-//! routing only. It does not direct, authorize or describe how to perform any
-//! blocked work, and it is not a safety, legal or compliance determination.
+//! "not_applicable" and never enter capacity allocation. Procedure and review
+//! requirements are three-state: unknown blocks. Unknown area hazard follows an
+//! explicit policy supplied with each request. The gate routes declared work and
+//! does not verify the declaration. It does not direct, authorize or describe how
+//! to perform any blocked work, and it is not a safety, legal or compliance
+//! determination.
 
-use crate::break_protection::Evidence;
+use crate::evidence::Evidence;
 
 pub const FOLLOW_UP: &str = "written_procedure_or_qualified_review";
+pub const STATUS_BLOCKED_PENDING_REVIEW: &str = "blocked_pending_review";
+pub const DEFERRAL_NOT_APPLICABLE: &str = "not_applicable";
+/// Ids longer than this many bytes are treated as unrecognized.
+pub const MAX_ID_LEN: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -62,6 +69,34 @@ pub enum Category {
     Unrecognized,
 }
 
+pub const ALL_CATEGORIES: &[Category] = &[
+    Category::Cleaning,
+    Category::Stocking,
+    Category::InventoryRetrieval,
+    Category::DeliveryReceiving,
+    Category::ShelfFacing,
+    Category::RestockSupplies,
+    Category::SignageUpdate,
+    Category::MaintenanceNotification,
+    Category::SafetyDocumentation,
+    Category::ShiftHandoff,
+    Category::ExteriorDutySafeOnly,
+    Category::DumpsterEntry,
+    Category::StructuralRepair,
+    Category::FallingMaterialIntervention,
+    Category::ElectricalRepair,
+    Category::FuelSystemWork,
+    Category::RefrigerationRepair,
+    Category::RestrictedCashOrSecurity,
+    Category::ChemicalMixing,
+    Category::HazardousAreaEntry,
+    Category::UnverifiedDilution,
+    Category::HazardousSpillResponseWithoutProcedure,
+    Category::FuelSpillCleanup,
+    Category::UnknownChemicalCleanup,
+    Category::Unrecognized,
+];
+
 pub const CATEGORY_IDS: &[(&str, Category)] = &[
     ("cleaning", Category::Cleaning),
     ("stocking", Category::Stocking),
@@ -93,12 +128,46 @@ pub const CATEGORY_IDS: &[(&str, Category)] = &[
 impl Category {
     /// Exact id match after trim and ASCII lowercase. Anything else fails closed.
     pub fn parse(id: &str) -> Category {
+        if id.len() > MAX_ID_LEN {
+            return Category::Unrecognized;
+        }
         let norm = id.trim().to_ascii_lowercase();
         CATEGORY_IDS
             .iter()
             .find(|(k, _)| *k == norm)
             .map(|(_, c)| *c)
             .unwrap_or(Category::Unrecognized)
+    }
+
+    /// Stable id for logs, so a decision can be reproduced.
+    pub fn canonical_id(self) -> &'static str {
+        match self {
+            Category::Cleaning => "cleaning",
+            Category::Stocking => "stocking",
+            Category::InventoryRetrieval => "inventory_retrieval",
+            Category::DeliveryReceiving => "delivery_receiving",
+            Category::ShelfFacing => "shelf_facing",
+            Category::RestockSupplies => "restock_supplies",
+            Category::SignageUpdate => "signage_update",
+            Category::MaintenanceNotification => "maintenance_notification",
+            Category::SafetyDocumentation => "safety_documentation",
+            Category::ShiftHandoff => "shift_handoff",
+            Category::ExteriorDutySafeOnly => "exterior_duty_safe_only",
+            Category::DumpsterEntry => "dumpster_entry",
+            Category::StructuralRepair => "structural_repair",
+            Category::FallingMaterialIntervention => "falling_material_intervention",
+            Category::ElectricalRepair => "electrical_repair",
+            Category::FuelSystemWork => "fuel_system_work",
+            Category::RefrigerationRepair => "refrigeration_repair",
+            Category::RestrictedCashOrSecurity => "restricted_cash_or_security",
+            Category::ChemicalMixing => "chemical_mixing",
+            Category::HazardousAreaEntry => "hazardous_area_entry",
+            Category::UnverifiedDilution => "unverified_dilution",
+            Category::HazardousSpillResponseWithoutProcedure => "hazardous_spill_response_without_procedure",
+            Category::FuelSpillCleanup => "fuel_spill_cleanup",
+            Category::UnknownChemicalCleanup => "unknown_chemical_cleanup",
+            Category::Unrecognized => "unrecognized",
+        }
     }
 
     pub fn duty(self) -> Option<Duty> {
@@ -144,32 +213,22 @@ pub enum HazardStatus {
     Unknown,
 }
 
+/// Three-state requirement. Unknown is never read as "not required".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum TaskStatus {
-    Eligible,
-    BlockedPendingReview,
+pub enum Requirement {
+    NotRequired,
+    Required,
+    Unknown,
 }
 
-impl TaskStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TaskStatus::Eligible => "eligible",
-            TaskStatus::BlockedPendingReview => "blocked_pending_review",
-        }
-    }
-}
-
+/// What to do with a permitted, non-exterior task when the area hazard status is unknown.
+/// There is no default: each request must state its policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum DeferralProbability {
-    NotApplicable,
-}
-
-impl DeferralProbability {
-    pub fn as_str(self) -> &'static str {
-        "not_applicable"
-    }
+pub enum UnknownHazardPolicy {
+    FlagOnly,
+    BlockUnknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +239,7 @@ pub enum GateReason {
     HazardGateActive,
     HazardStatusUnknown,
     ReviewOrProcedureRequired,
+    RequirementStatusUnknown,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -188,8 +248,9 @@ pub struct TaskRequest<'a> {
     pub minutes: u32,
     pub source: Evidence,
     pub area_hazard: HazardStatus,
-    pub written_procedure_required: bool,
-    pub qualified_review_required: bool,
+    pub unknown_hazard: UnknownHazardPolicy,
+    pub written_procedure: Requirement,
+    pub qualified_review: Requirement,
 }
 
 /// Only `gate()` can build this, so an allocator that accepts it cannot receive a gated task.
@@ -223,9 +284,10 @@ impl AllocatableTask {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockedTask {
     pub category: Category,
+    pub canonical_id: &'static str,
     pub reason: GateReason,
-    pub status: TaskStatus,
-    pub deferral_probability: DeferralProbability,
+    pub status: &'static str,
+    pub deferral_probability: &'static str,
     pub recommended_follow_up: &'static str,
 }
 
@@ -241,9 +303,10 @@ pub fn gate(req: &TaskRequest) -> GateOutcome {
     let blocked = |reason: GateReason| {
         GateOutcome::Blocked(BlockedTask {
             category,
+            canonical_id: category.canonical_id(),
             reason,
-            status: TaskStatus::BlockedPendingReview,
-            deferral_probability: DeferralProbability::NotApplicable,
+            status: STATUS_BLOCKED_PENDING_REVIEW,
+            deferral_probability: DEFERRAL_NOT_APPLICABLE,
             recommended_follow_up: FOLLOW_UP,
         })
     };
@@ -261,8 +324,14 @@ pub fn gate(req: &TaskRequest) -> GateOutcome {
     if category == Category::ExteriorDutySafeOnly && req.area_hazard != HazardStatus::Clear {
         return blocked(GateReason::HazardStatusUnknown);
     }
-    if req.written_procedure_required || req.qualified_review_required {
+    if req.area_hazard == HazardStatus::Unknown && req.unknown_hazard == UnknownHazardPolicy::BlockUnknown {
+        return blocked(GateReason::HazardStatusUnknown);
+    }
+    if req.written_procedure == Requirement::Required || req.qualified_review == Requirement::Required {
         return blocked(GateReason::ReviewOrProcedureRequired);
+    }
+    if req.written_procedure == Requirement::Unknown || req.qualified_review == Requirement::Unknown {
+        return blocked(GateReason::RequirementStatusUnknown);
     }
     GateOutcome::Allocatable(AllocatableTask {
         category,
@@ -300,42 +369,61 @@ pub fn summarize(reqs: &[TaskRequest]) -> GateSummary {
 mod tests {
     use super::*;
 
-    fn req(id: &str, hazard: HazardStatus, procedure: bool, review: bool) -> TaskRequest<'_> {
+    fn full<'a>(
+        id: &'a str,
+        hazard: HazardStatus,
+        policy: UnknownHazardPolicy,
+        procedure: Requirement,
+        review: Requirement,
+    ) -> TaskRequest<'a> {
         TaskRequest {
             category_id: id,
             minutes: 5,
             source: Evidence::ScenarioAssumption,
             area_hazard: hazard,
-            written_procedure_required: procedure,
-            qualified_review_required: review,
+            unknown_hazard: policy,
+            written_procedure: procedure,
+            qualified_review: review,
         }
+    }
+
+    fn plain(id: &str, hazard: HazardStatus) -> TaskRequest<'_> {
+        full(id, hazard, UnknownHazardPolicy::FlagOnly, Requirement::NotRequired, Requirement::NotRequired)
     }
 
     #[test]
     fn gated_tasks_never_reach_allocation() {
         let hazards = [HazardStatus::Clear, HazardStatus::Blocked, HazardStatus::Unknown];
+        let reqs = [Requirement::NotRequired, Requirement::Required, Requirement::Unknown];
+        let policies = [UnknownHazardPolicy::FlagOnly, UnknownHazardPolicy::BlockUnknown];
         for &(id, cat) in CATEGORY_IDS.iter() {
             for h in hazards {
-                for procedure in [false, true] {
-                    for review in [false, true] {
-                        match gate(&req(id, h, procedure, review)) {
-                            GateOutcome::Allocatable(t) => {
-                                assert!(cat.is_permitted());
-                                assert!(h != HazardStatus::Blocked);
-                                assert!(!procedure && !review);
-                                if cat == Category::ExteriorDutySafeOnly {
-                                    assert_eq!(h, HazardStatus::Clear);
+                for p in reqs {
+                    for r in reqs {
+                        for pol in policies {
+                            match gate(&full(id, h, pol, p, r)) {
+                                GateOutcome::Allocatable(t) => {
+                                    assert!(cat.is_permitted());
+                                    assert!(h != HazardStatus::Blocked);
+                                    assert_eq!(p, Requirement::NotRequired);
+                                    assert_eq!(r, Requirement::NotRequired);
+                                    if cat == Category::ExteriorDutySafeOnly {
+                                        assert_eq!(h, HazardStatus::Clear);
+                                    }
+                                    if h == HazardStatus::Unknown {
+                                        assert_eq!(pol, UnknownHazardPolicy::FlagOnly);
+                                    }
+                                    assert_eq!(t.hazard_status_unknown(), h == HazardStatus::Unknown);
+                                    assert_eq!(Some(t.duty()), cat.duty());
                                 }
-                                assert_eq!(t.hazard_status_unknown(), h == HazardStatus::Unknown);
-                                assert_eq!(Some(t.duty()), cat.duty());
-                            }
-                            GateOutcome::Blocked(b) => {
-                                assert_eq!(b.status, TaskStatus::BlockedPendingReview);
-                                assert_eq!(b.status.as_str(), "blocked_pending_review");
-                                assert_eq!(b.deferral_probability.as_str(), "not_applicable");
-                                assert_eq!(b.recommended_follow_up, FOLLOW_UP);
-                                if !cat.is_permitted() {
-                                    assert_eq!(b.reason, GateReason::ProhibitedCategory);
+                                GateOutcome::Blocked(b) => {
+                                    assert_eq!(b.status, STATUS_BLOCKED_PENDING_REVIEW);
+                                    assert_eq!(b.deferral_probability, DEFERRAL_NOT_APPLICABLE);
+                                    assert_eq!(b.recommended_follow_up, FOLLOW_UP);
+                                    assert_eq!(b.canonical_id, cat.canonical_id());
+                                    if !cat.is_permitted() {
+                                        assert_eq!(b.reason, GateReason::ProhibitedCategory);
+                                    }
                                 }
                             }
                         }
@@ -348,7 +436,7 @@ mod tests {
     #[test]
     fn permitted_categories_pass_when_clear_and_unrestricted() {
         for &(id, cat) in CATEGORY_IDS.iter().filter(|(_, c)| c.is_permitted()) {
-            match gate(&req(id, HazardStatus::Clear, false, false)) {
+            match gate(&plain(id, HazardStatus::Clear)) {
                 GateOutcome::Allocatable(t) => assert_eq!(t.category(), cat),
                 GateOutcome::Blocked(_) => panic!("permitted category was blocked: {id}"),
             }
@@ -359,7 +447,7 @@ mod tests {
     fn prohibited_categories_are_blocked_in_every_state() {
         for &(id, cat) in CATEGORY_IDS.iter().filter(|(_, c)| !c.is_permitted()) {
             for h in [HazardStatus::Clear, HazardStatus::Blocked, HazardStatus::Unknown] {
-                let out = gate(&req(id, h, false, false));
+                let out = gate(&plain(id, h));
                 assert!(matches!(out, GateOutcome::Blocked(ref b) if b.category == cat));
             }
         }
@@ -368,10 +456,10 @@ mod tests {
     #[test]
     fn unrecognized_ids_fail_closed() {
         for id in ["", "   ", "unlisted_task", "clean ing", "cleaning;", "\u{ff43}leaning", "restricted_unknown"] {
-            match gate(&req(id, HazardStatus::Clear, false, false)) {
+            match gate(&plain(id, HazardStatus::Clear)) {
                 GateOutcome::Blocked(b) => {
                     assert_eq!(b.reason, GateReason::UnrecognizedCategory);
-                    assert_eq!(b.category, Category::Unrecognized);
+                    assert_eq!(b.canonical_id, "unrecognized");
                 }
                 GateOutcome::Allocatable(_) => panic!("unrecognized id allocated: {id:?}"),
             }
@@ -379,50 +467,110 @@ mod tests {
     }
 
     #[test]
+    fn overlong_ids_are_rejected_even_when_they_trim_to_a_valid_id() {
+        let long = format!("{}cleaning", " ".repeat(70));
+        assert!(long.len() > MAX_ID_LEN);
+        let out = gate(&plain(&long, HazardStatus::Clear));
+        assert!(matches!(out, GateOutcome::Blocked(ref b) if b.reason == GateReason::UnrecognizedCategory));
+        let exact = format!("{}cleaning", " ".repeat(MAX_ID_LEN - 8));
+        assert_eq!(exact.len(), MAX_ID_LEN);
+        assert!(matches!(gate(&plain(&exact, HazardStatus::Clear)), GateOutcome::Allocatable(_)));
+    }
+
+    #[test]
     fn id_matching_trims_and_ignores_ascii_case() {
-        assert!(matches!(
-            gate(&req(" CLEANING ", HazardStatus::Clear, false, false)),
-            GateOutcome::Allocatable(_)
-        ));
-        assert!(matches!(
-            gate(&req("FUEL_SYSTEM_WORK", HazardStatus::Clear, false, false)),
-            GateOutcome::Blocked(_)
-        ));
+        assert!(matches!(gate(&plain(" CLEANING ", HazardStatus::Clear)), GateOutcome::Allocatable(_)));
+        assert!(matches!(gate(&plain("FUEL_SYSTEM_WORK", HazardStatus::Clear)), GateOutcome::Blocked(_)));
     }
 
     #[test]
-    fn exterior_duty_requires_a_clear_area() {
-        let clear = gate(&req("exterior_duty_safe_only", HazardStatus::Clear, false, false));
-        assert!(matches!(clear, GateOutcome::Allocatable(_)));
-        let unknown = gate(&req("exterior_duty_safe_only", HazardStatus::Unknown, false, false));
-        assert!(matches!(unknown, GateOutcome::Blocked(ref b) if b.reason == GateReason::HazardStatusUnknown));
-        let blocked = gate(&req("exterior_duty_safe_only", HazardStatus::Blocked, false, false));
-        assert!(matches!(blocked, GateOutcome::Blocked(ref b) if b.reason == GateReason::HazardGateActive));
-    }
-
-    #[test]
-    fn unknown_hazard_on_other_permitted_work_is_flagged_not_hidden() {
-        match gate(&req("stocking", HazardStatus::Unknown, false, false)) {
-            GateOutcome::Allocatable(t) => assert!(t.hazard_status_unknown()),
-            GateOutcome::Blocked(_) => panic!("stocking with unknown hazard should be flagged, not blocked"),
+    fn exterior_duty_requires_a_clear_area_under_any_policy() {
+        for pol in [UnknownHazardPolicy::FlagOnly, UnknownHazardPolicy::BlockUnknown] {
+            let mk = |h| full("exterior_duty_safe_only", h, pol, Requirement::NotRequired, Requirement::NotRequired);
+            assert!(matches!(gate(&mk(HazardStatus::Clear)), GateOutcome::Allocatable(_)));
+            assert!(matches!(
+                gate(&mk(HazardStatus::Unknown)),
+                GateOutcome::Blocked(ref b) if b.reason == GateReason::HazardStatusUnknown
+            ));
+            assert!(matches!(
+                gate(&mk(HazardStatus::Blocked)),
+                GateOutcome::Blocked(ref b) if b.reason == GateReason::HazardGateActive
+            ));
         }
     }
 
     #[test]
-    fn procedure_or_review_requirements_block() {
-        for (p, r) in [(true, false), (false, true), (true, true)] {
-            let out = gate(&req("cleaning", HazardStatus::Clear, p, r));
-            assert!(matches!(out, GateOutcome::Blocked(ref b) if b.reason == GateReason::ReviewOrProcedureRequired));
+    fn unknown_hazard_follows_the_stated_policy() {
+        let flag = full("stocking", HazardStatus::Unknown, UnknownHazardPolicy::FlagOnly, Requirement::NotRequired, Requirement::NotRequired);
+        match gate(&flag) {
+            GateOutcome::Allocatable(t) => assert!(t.hazard_status_unknown()),
+            GateOutcome::Blocked(_) => panic!("flag-only policy should allocate with a flag"),
+        }
+        let block = TaskRequest { unknown_hazard: UnknownHazardPolicy::BlockUnknown, ..flag };
+        assert!(matches!(
+            gate(&block),
+            GateOutcome::Blocked(ref b) if b.reason == GateReason::HazardStatusUnknown
+        ));
+    }
+
+    #[test]
+    fn requirement_flags_are_three_state() {
+        let policy = UnknownHazardPolicy::FlagOnly;
+        let mk = |p, r| full("cleaning", HazardStatus::Clear, policy, p, r);
+        assert!(matches!(gate(&mk(Requirement::NotRequired, Requirement::NotRequired)), GateOutcome::Allocatable(_)));
+        assert!(matches!(
+            gate(&mk(Requirement::Required, Requirement::NotRequired)),
+            GateOutcome::Blocked(ref b) if b.reason == GateReason::ReviewOrProcedureRequired
+        ));
+        assert!(matches!(
+            gate(&mk(Requirement::NotRequired, Requirement::Required)),
+            GateOutcome::Blocked(ref b) if b.reason == GateReason::ReviewOrProcedureRequired
+        ));
+        assert!(matches!(
+            gate(&mk(Requirement::Unknown, Requirement::NotRequired)),
+            GateOutcome::Blocked(ref b) if b.reason == GateReason::RequirementStatusUnknown
+        ));
+        assert!(matches!(
+            gate(&mk(Requirement::Unknown, Requirement::Required)),
+            GateOutcome::Blocked(ref b) if b.reason == GateReason::ReviewOrProcedureRequired
+        ));
+    }
+
+    #[test]
+    fn category_tables_are_consistent() {
+        for (i, (a, _)) in CATEGORY_IDS.iter().enumerate() {
+            assert_eq!(*a, a.trim().to_ascii_lowercase());
+            assert!(a.len() <= MAX_ID_LEN && !a.is_empty());
+            for (b, _) in CATEGORY_IDS.iter().skip(i + 1) {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(ALL_CATEGORIES.len(), 25);
+        for (i, c) in ALL_CATEGORIES.iter().enumerate() {
+            if *c != Category::Unrecognized {
+                assert!(CATEGORY_IDS.iter().any(|(_, v)| v == c), "category missing from table: {c:?}");
+            }
+            for d in ALL_CATEGORIES.iter().skip(i + 1) {
+                assert_ne!(c, d);
+                assert_ne!(c.canonical_id(), d.canonical_id());
+            }
+        }
+        let permitted = ALL_CATEGORIES.iter().filter(|c| c.is_permitted()).count();
+        assert_eq!(permitted, 11);
+        for c in ALL_CATEGORIES {
+            if *c != Category::RestrictedCashOrSecurity && *c != Category::Unrecognized {
+                assert_eq!(Category::parse(c.canonical_id()), *c);
+            }
         }
     }
 
     #[test]
     fn summary_separates_allocatable_from_blocked() {
         let reqs = [
-            req("cleaning", HazardStatus::Clear, false, false),
-            req("electrical_repair", HazardStatus::Clear, false, false),
-            req("stocking", HazardStatus::Blocked, false, false),
-            req("exterior_duty_safe_only", HazardStatus::Unknown, false, false),
+            plain("cleaning", HazardStatus::Clear),
+            plain("electrical_repair", HazardStatus::Clear),
+            plain("stocking", HazardStatus::Blocked),
+            plain("exterior_duty_safe_only", HazardStatus::Unknown),
         ];
         let s = summarize(&reqs);
         assert_eq!(s.allocatable.len(), 1);
@@ -432,7 +580,7 @@ mod tests {
 
     #[test]
     fn duty_mapping_covers_all_four_accounting_duties() {
-        let duty = |id: &str| match gate(&req(id, HazardStatus::Clear, false, false)) {
+        let duty = |id: &str| match gate(&plain(id, HazardStatus::Clear)) {
             GateOutcome::Allocatable(t) => t.duty(),
             GateOutcome::Blocked(_) => panic!("blocked"),
         };
@@ -440,6 +588,9 @@ mod tests {
         assert_eq!(duty("delivery_receiving"), Duty::Stocking);
         assert_eq!(duty("signage_update"), Duty::Signage);
         assert_eq!(duty("shift_handoff"), Duty::Other);
+        assert_eq!(Duty::Cleaning.index(), 0);
+        assert_eq!(Duty::Stocking.index(), 1);
         assert_eq!(Duty::Signage.index(), 2);
+        assert_eq!(Duty::Other.index(), 3);
     }
 }
