@@ -1,0 +1,9 @@
+stateDiagram-v2
+    [*] --> Init
+    Init --> PhoneCaptured
+    PhoneCaptured --> RewardLocked
+    RewardLocked --> TenderSelected
+    TenderSelected --> RewardLocked: cancel tender
+    TenderSelected --> PaymentCompleted: paid >= total
+    PaymentCompleted --> RewardCommitted
+    RewardLocked --> RewardExpired: void, TTL, or zero eligibility
