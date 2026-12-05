@@ -1,14 +1,14 @@
 //! Labor-minute accounting over time slices, without double counting.
 //!
 //! Rule: one role-minute serves one duty. Customer-service coverage is a
-//! requirement on a slice, not a task, and it consumes role-minutes
-//! exclusively (assumption). Protected minutes and other unavailable minutes
-//! are never capacity. Unknown inputs stay unknown and never default to zero.
-//! Tasks enter only through the safety gate. Output is a simulation: a
-//! feasible-time estimate, not a legal staffing conclusion, and a shortfall is
-//! a signal for people to review, never an optimization target.
+//! requirement on a slice, not a task, and it consumes role-minutes exclusively
+//! (assumption). Protected minutes and other unavailable minutes are never
+//! capacity. Unknown inputs stay unknown and never default to zero. Tasks enter
+//! only through the safety gate. Output is a simulation: a feasible-time estimate,
+//! not a legal staffing conclusion. A shortfall is a signal for people to review,
+//! never an optimization target.
 
-use crate::break_protection::Evidence;
+use crate::evidence::{Evidence, EvidenceFractions, EvidenceTally};
 use crate::safety_gate::{AllocatableTask, Duty};
 use std::fmt;
 
@@ -18,10 +18,12 @@ pub const MAX_SLICE_MINUTES: u32 = 1440;
 pub const MAX_ROLES: u32 = 1000;
 pub const MAX_TASK_MINUTES: u32 = 1_000_000;
 
-pub const LIMITATIONS: [&str; 3] = [
+pub const LIMITATIONS: [&str; 5] = [
     "Simulation only; not a measurement of any worker.",
     "A positive gap or shortfall is not evidence of unlawful understaffing and does not set a staffing requirement.",
     "Service coverage is assumed to consume a role exclusively during a slice; any overlap needs a documented factor.",
+    "Flexible tasks are treated as divisible across slices, so the shortfall is a lower bound on true infeasibility.",
+    "A negative gap is modeled slack: it omits interruptions, unplanned customer tasks and walkarounds, and is not an input to staffing reduction.",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +117,7 @@ pub struct SliceResult {
     pub leftover_minutes: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Accounting {
     pub label: &'static str,
     pub slices: Vec<SliceResult>,
@@ -126,20 +128,22 @@ pub struct Accounting {
     pub service_minutes: Option<u64>,
     pub demand_total_minutes: Option<u64>,
     pub available_total_minutes: Option<u64>,
-    /// G = D - A. Positive is a gap, negative is a surplus.
+    /// G = D - A. Positive is a gap. Negative is modeled slack, not idle time.
     pub gap_minutes: Option<i64>,
     pub flexible_capacity_minutes: Option<u64>,
     pub flexible_deficit_minutes: Option<u64>,
     pub coverage_conflict_minutes: Option<u64>,
-    /// Timing-adjusted shortfall; always at least max(G, 0).
+    /// Timing-adjusted shortfall; always at least max(G, 0). A lower bound, since flexible tasks are treated as divisible.
     pub shortfall_minutes: Option<u64>,
-    pub unknown_input_count: usize,
-    pub assumption_count: usize,
+    pub evidence: EvidenceTally,
+    pub evidence_fractions: EvidenceFractions,
     pub hazard_unknown_task_count: usize,
+    /// Minutes of tasks admitted under a flag-only unknown-hazard policy, for with/without comparison.
+    pub hazard_unknown_task_minutes: u64,
 }
 
 fn source_matches(has_value: bool, src: Evidence) -> bool {
-    has_value != (src == Evidence::Unknown)
+    has_value != src.is_unknown()
 }
 
 fn validate_slice(s: &SliceInput) -> Result<(), AccountingError> {
@@ -159,6 +163,90 @@ fn validate_slice(s: &SliceInput) -> Result<(), AccountingError> {
         return Err(AccountingError::SourceMismatch);
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct Sums {
+    cap: u64,
+    service: u64,
+    conflict: u64,
+    deficit: u64,
+    leftover: u64,
+}
+
+/// Returns the slice result and whether every input it needs was known.
+fn slice_result(index: usize, s: &SliceInput, fixed: u64, sums: &mut Sums) -> (SliceResult, bool) {
+    let l = s.minutes as u64;
+    let gross = s.roles_present.map(|r| r as u64 * l);
+    let held = s.protected_minutes.map(|p| p as u64 + s.other_unavailable_minutes as u64);
+    let (cap, overcommit) = match (gross, held) {
+        (Some(g), Some(h)) => (Some(g.saturating_sub(h)), Some(h.saturating_sub(g))),
+        _ => (None, None),
+    };
+    let service = s.service_roles_required.map(|r| r as u64 * l);
+
+    let (conflict, deficit, leftover, known) = match (cap, service) {
+        (Some(c), Some(sv)) => {
+            let residual = c.saturating_sub(sv);
+            let conflict = sv.saturating_sub(c);
+            let deficit = fixed.saturating_sub(residual);
+            let leftover = residual.saturating_sub(fixed);
+            sums.cap += c;
+            sums.service += sv;
+            sums.conflict += conflict;
+            sums.deficit += deficit;
+            sums.leftover += leftover;
+            (Some(conflict), Some(deficit), Some(leftover), true)
+        }
+        _ => (None, None, None, false),
+    };
+
+    (
+        SliceResult {
+            index,
+            gross_minutes: gross,
+            capacity_minutes: cap,
+            protected_overcommit_minutes: overcommit,
+            service_minutes: service,
+            fixed_task_minutes: fixed,
+            coverage_conflict_minutes: conflict,
+            task_deficit_minutes: deficit,
+            leftover_minutes: leftover,
+        },
+        known,
+    )
+}
+
+#[derive(Default)]
+struct Totals {
+    service: Option<u64>,
+    demand: Option<u64>,
+    available: Option<u64>,
+    gap: Option<i64>,
+    flex_cap: Option<u64>,
+    flex_def: Option<u64>,
+    conflict: Option<u64>,
+    shortfall: Option<u64>,
+}
+
+fn totals(complete: bool, sums: &Sums, flexible: u64, task_demand: u64) -> Result<Totals, AccountingError> {
+    if !complete {
+        return Ok(Totals::default());
+    }
+    let demand = sums.service + task_demand;
+    let flex_def = flexible.saturating_sub(sums.leftover);
+    let demand_i = i64::try_from(demand).map_err(|_| AccountingError::TooLarge)?;
+    let cap_i = i64::try_from(sums.cap).map_err(|_| AccountingError::TooLarge)?;
+    Ok(Totals {
+        service: Some(sums.service),
+        demand: Some(demand),
+        available: Some(sums.cap),
+        gap: Some(demand_i - cap_i),
+        flex_cap: Some(sums.leftover),
+        flex_def: Some(flex_def),
+        conflict: Some(sums.conflict),
+        shortfall: Some(sums.conflict + sums.deficit + flex_def),
+    })
 }
 
 pub fn account(slices: &[SliceInput], tasks: &[TaskDemand]) -> Result<Accounting, AccountingError> {
@@ -195,88 +283,27 @@ pub fn account(slices: &[SliceInput], tasks: &[TaskDemand]) -> Result<Accounting
     }
     let fixed_total: u64 = fixed_by_slice.iter().sum();
 
+    let mut sums = Sums::default();
     let mut complete = true;
-    let (mut sum_cap, mut sum_service, mut sum_conflict, mut sum_deficit, mut sum_leftover) =
-        (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut results = Vec::with_capacity(slices.len());
-
     for (i, s) in slices.iter().enumerate() {
-        let l = s.minutes as u64;
-        let gross = s.roles_present.map(|r| r as u64 * l);
-        let held = s.protected_minutes.map(|p| p as u64 + s.other_unavailable_minutes as u64);
-        let (cap, overcommit) = match (gross, held) {
-            (Some(g), Some(h)) => (Some(g.saturating_sub(h)), Some(h.saturating_sub(g))),
-            _ => (None, None),
-        };
-        let service = s.service_roles_required.map(|r| r as u64 * l);
-        let fixed = fixed_by_slice[i];
-
-        let (conflict, deficit, leftover) = match (cap, service) {
-            (Some(c), Some(sv)) => {
-                let residual = c.saturating_sub(sv);
-                let conflict = sv.saturating_sub(c);
-                let deficit = fixed.saturating_sub(residual);
-                let leftover = residual.saturating_sub(fixed);
-                sum_cap += c;
-                sum_service += sv;
-                sum_conflict += conflict;
-                sum_deficit += deficit;
-                sum_leftover += leftover;
-                (Some(conflict), Some(deficit), Some(leftover))
-            }
-            _ => {
-                complete = false;
-                (None, None, None)
-            }
-        };
-
-        results.push(SliceResult {
-            index: i,
-            gross_minutes: gross,
-            capacity_minutes: cap,
-            protected_overcommit_minutes: overcommit,
-            service_minutes: service,
-            fixed_task_minutes: fixed,
-            coverage_conflict_minutes: conflict,
-            task_deficit_minutes: deficit,
-            leftover_minutes: leftover,
-        });
+        let (r, known) = slice_result(i, s, fixed_by_slice[i], &mut sums);
+        complete &= known;
+        results.push(r);
     }
 
-    let mut unknown_input_count = 0usize;
-    let mut assumption_count = 0usize;
-    let mut tally = |e: Evidence| match e {
-        Evidence::Unknown => unknown_input_count += 1,
-        Evidence::ScenarioAssumption => assumption_count += 1,
-        _ => {}
-    };
+    let mut evidence = EvidenceTally::default();
     for s in slices {
-        tally(s.roles_source);
-        tally(s.protected_source);
-        tally(s.service_source);
+        evidence.add(s.roles_source);
+        evidence.add(s.protected_source);
+        evidence.add(s.service_source);
     }
     for t in tasks {
-        tally(t.source);
+        evidence.add(t.source);
     }
 
     let task_demand_minutes = fixed_total + flexible;
-    let (service_total, demand_total, available_total, gap, flex_cap, flex_def, conflict_total, shortfall) =
-        if complete {
-            let demand = sum_service + task_demand_minutes;
-            let flex_deficit = flexible.saturating_sub(sum_leftover);
-            (
-                Some(sum_service),
-                Some(demand),
-                Some(sum_cap),
-                Some(demand as i64 - sum_cap as i64),
-                Some(sum_leftover),
-                Some(flex_deficit),
-                Some(sum_conflict),
-                Some(sum_conflict + sum_deficit + flex_deficit),
-            )
-        } else {
-            (None, None, None, None, None, None, None, None)
-        };
+    let t = totals(complete, &sums, flexible, task_demand_minutes)?;
 
     Ok(Accounting {
         label: "simulation",
@@ -284,24 +311,29 @@ pub fn account(slices: &[SliceInput], tasks: &[TaskDemand]) -> Result<Accounting
         demand_by_duty,
         task_demand_minutes,
         flexible_demand_minutes: flexible,
-        service_minutes: service_total,
-        demand_total_minutes: demand_total,
-        available_total_minutes: available_total,
-        gap_minutes: gap,
-        flexible_capacity_minutes: flex_cap,
-        flexible_deficit_minutes: flex_def,
-        coverage_conflict_minutes: conflict_total,
-        shortfall_minutes: shortfall,
-        unknown_input_count,
-        assumption_count,
-        hazard_unknown_task_count: tasks.iter().filter(|t| t.hazard_status_unknown).count(),
+        service_minutes: t.service,
+        demand_total_minutes: t.demand,
+        available_total_minutes: t.available,
+        gap_minutes: t.gap,
+        flexible_capacity_minutes: t.flex_cap,
+        flexible_deficit_minutes: t.flex_def,
+        coverage_conflict_minutes: t.conflict,
+        shortfall_minutes: t.shortfall,
+        evidence,
+        evidence_fractions: evidence.fractions(),
+        hazard_unknown_task_count: tasks.iter().filter(|x| x.hazard_status_unknown).count(),
+        hazard_unknown_task_minutes: tasks
+            .iter()
+            .filter(|x| x.hazard_status_unknown)
+            .map(|x| x.minutes as u64)
+            .sum(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::safety_gate::{gate, GateOutcome, HazardStatus, TaskRequest};
+    use crate::safety_gate::{gate, GateOutcome, HazardStatus, Requirement, TaskRequest, UnknownHazardPolicy};
 
     fn slice(minutes: u32, roles: Option<u32>, protected: Option<u32>, service: Option<u32>) -> SliceInput {
         let src = |o: Option<u32>| if o.is_some() { Evidence::ScenarioAssumption } else { Evidence::Unknown };
@@ -317,19 +349,24 @@ mod tests {
         }
     }
 
-    fn task(id: &str, minutes: u32, slice: Option<usize>) -> TaskDemand {
+    fn task_with(id: &str, minutes: u32, slice: Option<usize>, source: Evidence, hazard: HazardStatus) -> TaskDemand {
         let req = TaskRequest {
             category_id: id,
             minutes,
-            source: Evidence::ScenarioAssumption,
-            area_hazard: HazardStatus::Clear,
-            written_procedure_required: false,
-            qualified_review_required: false,
+            source,
+            area_hazard: hazard,
+            unknown_hazard: UnknownHazardPolicy::FlagOnly,
+            written_procedure: Requirement::NotRequired,
+            qualified_review: Requirement::NotRequired,
         };
         match gate(&req) {
             GateOutcome::Allocatable(t) => TaskDemand::from_allocatable(&t, slice),
             _ => panic!("test task must be allocatable"),
         }
+    }
+
+    fn task(id: &str, minutes: u32, slice: Option<usize>) -> TaskDemand {
+        task_with(id, minutes, slice, Evidence::ScenarioAssumption, HazardStatus::Clear)
     }
 
     #[test]
@@ -382,6 +419,20 @@ mod tests {
     }
 
     #[test]
+    fn per_duty_demand_is_attributed_to_the_right_duty() {
+        let slices = [slice(60, Some(4), Some(0), Some(0))];
+        let tasks = [
+            task("cleaning", 1, None),
+            task("stocking", 2, None),
+            task("signage_update", 4, None),
+            task("shift_handoff", 8, None),
+        ];
+        let a = account(&slices, &tasks).unwrap();
+        assert_eq!(a.demand_by_duty, [1, 2, 4, 8]);
+        assert_eq!(a.task_demand_minutes, 15);
+    }
+
+    #[test]
     fn protected_minutes_never_count_as_capacity() {
         let s = [slice(10, Some(2), Some(4), Some(0))];
         let fits = account(&s, &[task("stocking", 16, None)]).unwrap();
@@ -408,11 +459,30 @@ mod tests {
         assert_eq!(a.gap_minutes, None);
         assert_eq!(a.shortfall_minutes, None);
         assert_eq!(a.task_demand_minutes, 5);
-        assert_eq!(a.unknown_input_count, 1);
+        assert_eq!(a.evidence.unknown, 1);
         let b = account(&[slice(10, None, Some(0), Some(0))], &[]).unwrap();
         assert_eq!(b.gap_minutes, None);
         let c = account(&[slice(10, Some(1), Some(0), None)], &[]).unwrap();
         assert_eq!(c.service_minutes, None);
+    }
+
+    #[test]
+    fn evidence_tally_and_hazard_flag_minutes_are_reported() {
+        let t = task_with("stocking", 5, None, Evidence::FieldReported, HazardStatus::Unknown);
+        let a = account(&[slice(10, Some(1), Some(0), Some(0))], &[t]).unwrap();
+        assert_eq!(a.evidence.assumed, 3);
+        assert_eq!(a.evidence.reported_or_supported, 1);
+        assert_eq!(a.evidence.unknown, 0);
+        assert_eq!(a.evidence_fractions.input_completeness, Some(1.0));
+        assert_eq!(a.evidence_fractions.assumed, Some(0.75));
+        assert_eq!(a.hazard_unknown_task_count, 1);
+        assert_eq!(a.hazard_unknown_task_minutes, 5);
+    }
+
+    #[test]
+    fn limitations_state_the_lower_bound_and_modeled_slack() {
+        assert!(LIMITATIONS.iter().any(|l| l.contains("lower bound")));
+        assert!(LIMITATIONS.iter().any(|l| l.contains("modeled slack")));
     }
 
     #[test]
@@ -431,8 +501,6 @@ mod tests {
         let mut bad2 = slice(10, Some(1), None, Some(0));
         bad2.protected_source = Evidence::FieldReported;
         assert_eq!(account(&[bad2], &[]), Err(AccountingError::SourceMismatch));
-        let many = vec![slice(1, Some(1), Some(0), Some(0)); MAX_SLICES + 1];
-        assert_eq!(account(&many, &[]), Err(AccountingError::TooManySlices));
         assert_eq!(
             account(&[slice(10, Some(1), Some(0), Some(0))], &[task("cleaning", MAX_TASK_MINUTES + 1, None)]),
             Err(AccountingError::TooLarge)
@@ -440,23 +508,31 @@ mod tests {
     }
 
     #[test]
-    fn counts_assumptions_and_unknown_hazard_tasks() {
-        let req = TaskRequest {
-            category_id: "stocking",
-            minutes: 5,
-            source: Evidence::FieldReported,
-            area_hazard: HazardStatus::Unknown,
-            written_procedure_required: false,
-            qualified_review_required: false,
-        };
-        let t = match gate(&req) {
-            GateOutcome::Allocatable(t) => TaskDemand::from_allocatable(&t, None),
-            _ => panic!("expected allocatable"),
-        };
-        let a = account(&[slice(10, Some(1), Some(0), Some(0))], &[t]).unwrap();
-        assert_eq!(a.assumption_count, 3);
-        assert_eq!(a.hazard_unknown_task_count, 1);
-        assert_eq!(a.unknown_input_count, 0);
+    fn limits_are_inclusive_at_the_boundary() {
+        assert!(account(&[slice(MAX_SLICE_MINUTES, Some(MAX_ROLES), Some(0), Some(MAX_ROLES))], &[]).is_ok());
+        let slices = vec![slice(1, Some(1), Some(0), Some(0)); MAX_SLICES];
+        assert!(account(&slices, &[]).is_ok());
+        let too_many_slices = vec![slice(1, Some(1), Some(0), Some(0)); MAX_SLICES + 1];
+        assert_eq!(account(&too_many_slices, &[]), Err(AccountingError::TooManySlices));
+
+        let one = [slice(10, Some(1), Some(0), Some(0))];
+        let at_limit: Vec<TaskDemand> = (0..MAX_TASKS).map(|_| task("stocking", 1, None)).collect();
+        assert!(account(&one, &at_limit).is_ok());
+        let over_limit: Vec<TaskDemand> = (0..=MAX_TASKS).map(|_| task("stocking", 1, None)).collect();
+        assert_eq!(account(&one, &over_limit), Err(AccountingError::TooManyTasks));
+    }
+
+    #[test]
+    fn all_maximum_inputs_do_not_overflow() {
+        let slices = vec![slice(MAX_SLICE_MINUTES, Some(MAX_ROLES), Some(0), Some(MAX_ROLES)); MAX_SLICES];
+        let tasks: Vec<TaskDemand> = (0..MAX_TASKS).map(|_| task("stocking", MAX_TASK_MINUTES, None)).collect();
+        let a = account(&slices, &tasks).unwrap();
+        let cap = MAX_ROLES as u64 * MAX_SLICE_MINUTES as u64 * MAX_SLICES as u64;
+        let flexible = MAX_TASKS as u64 * MAX_TASK_MINUTES as u64;
+        assert_eq!(a.available_total_minutes, Some(cap));
+        assert_eq!(a.demand_total_minutes, Some(cap + flexible));
+        assert_eq!(a.gap_minutes, Some(flexible as i64));
+        assert_eq!(a.shortfall_minutes, Some(flexible));
     }
 
     #[test]
